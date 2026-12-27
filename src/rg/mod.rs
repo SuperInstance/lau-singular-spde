@@ -9,7 +9,7 @@
 //! - Relevant/irrelevant perturbations: stability of fixed points
 
 use nalgebra::DVector;
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
 /// A point in coupling constant space.
@@ -26,11 +26,20 @@ pub struct CouplingSpace {
 }
 
 impl CouplingSpace {
+    /// A point in coupling space with no higher-order couplings.
     pub fn new(mass: f64, coupling: f64, noise: f64) -> Self {
-        Self { mass, coupling, noise, higher_couplings: Vec::new() }
+        Self {
+            mass,
+            coupling,
+            noise,
+            higher_couplings: Vec::new(),
+        }
     }
 
-    /// Euclidean distance in coupling space.
+    /// Euclidean distance in the three-dimensional coupling space
+    /// `(m², λ, σ²)`.
+    ///
+    /// `higher_couplings` are **not** part of the distance.
     pub fn distance(&self, other: &CouplingSpace) -> f64 {
         let dm = self.mass - other.mass;
         let dc = self.coupling - other.coupling;
@@ -39,19 +48,24 @@ impl CouplingSpace {
     }
 
     /// Add two coupling vectors.
+    ///
+    /// `higher_couplings` are zipped pairwise, so the result has
+    /// `min(len(self), len(other))` higher-order entries.
     pub fn add(&self, other: &CouplingSpace) -> CouplingSpace {
         CouplingSpace {
             mass: self.mass + other.mass,
             coupling: self.coupling + other.coupling,
             noise: self.noise + other.noise,
-            higher_couplings: self.higher_couplings.iter()
+            higher_couplings: self
+                .higher_couplings
+                .iter()
                 .zip(other.higher_couplings.iter())
                 .map(|(a, b)| a + b)
                 .collect(),
         }
     }
 
-    /// Scale coupling vector.
+    /// Scale every entry of the coupling vector by `factor`.
     pub fn scale(&self, factor: f64) -> CouplingSpace {
         CouplingSpace {
             mass: self.mass * factor,
@@ -67,18 +81,43 @@ impl CouplingSpace {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum BetaFunction {
     /// Φ⁴ in d < 4: β(λ) = (4-d)λ - aλ² (super-renormalizable)
-    Phi4SuperRenorm { dim: usize, coefficient: f64 },
+    Phi4SuperRenorm {
+        /// The number of spatial dimensions `d`.
+        dim: usize,
+        /// The one-loop coefficient `a`.
+        coefficient: f64,
+    },
     /// Wilson-Fisher: β(λ) = ελ - bλ² + cλ³ (ε = 4-d expansion)
-    WilsonFisher { epsilon: f64, b: f64, c: f64 },
+    WilsonFisher {
+        /// The expansion parameter `ε = 4 - d`.
+        epsilon: f64,
+        /// The coefficient `b` of the quadratic term.
+        b: f64,
+        /// The coefficient `c` of the cubic term.
+        c: f64,
+    },
     /// KPZ: β(λ) = (2-d)/2 · λ + higher order
-    KPZ { dim: usize },
+    KPZ {
+        /// The number of spatial dimensions `d`.
+        dim: usize,
+    },
     /// Custom β-function as polynomial coefficients [β₀, β₁, β₂, ...]
     /// β(λ) = β₀ + β₁λ + β₂λ² + ...
-    Custom { coefficients: Vec<f64> },
+    Custom {
+        /// The coefficients, from the constant term upwards.
+        coefficients: Vec<f64>,
+    },
 }
 
 impl BetaFunction {
-    /// Evaluate the β-function at coupling λ.
+    /// Evaluate the β-function at the coupling `λ`.
+    ///
+    /// `β(λ) = dλ/dt` with `t = ln(scale)`.
+    ///
+    /// # Complexity
+    ///
+    /// `O(1)` for the three built-in forms, `O(k)` for
+    /// `Custom` with `k` coefficients.
     pub fn evaluate(&self, lambda: f64) -> f64 {
         match self {
             BetaFunction::Phi4SuperRenorm { dim, coefficient } => {
@@ -92,15 +131,29 @@ impl BetaFunction {
                 let d = *dim as f64;
                 (2.0 - d) / 2.0 * lambda
             }
-            BetaFunction::Custom { coefficients } => {
-                coefficients.iter().enumerate()
-                    .map(|(i, c)| c * lambda.powi(i as i32))
-                    .sum()
-            }
+            BetaFunction::Custom { coefficients } => coefficients
+                .iter()
+                .enumerate()
+                .map(|(i, c)| c * lambda.powi(i as i32))
+                .sum(),
         }
     }
 
-    /// Find fixed points: β(λ*) = 0.
+    /// Find the fixed points `β(λ*) = 0` of this β-function.
+    ///
+    /// The returned list always starts with `0.0`. For `Phi4SuperRenorm`,
+    /// `WilsonFisher` and `KPZ` the value `0.0` is a genuine fixed point
+    /// (`beta(0) = 0`); for `Custom` it is one only when the constant
+    /// coefficient is zero.
+    /// For `WilsonFisher` the returned values are the **factorised** roots
+    /// `ε/b` and `b/c`, not the roots of the cubic
+    /// `ελ - bλ² + cλ³` (the exact non-trivial root is
+    /// `(ε - √(ε² - 4bc)) / (2c)` when the discriminant is positive).
+    /// Use this list as the set of *candidate* fixed points and check
+    /// `β(λ*) == 0` before relying on one.
+    ///
+    /// For `Custom` the only fixed point returned is `0.0`; the roots of a
+    /// user-supplied polynomial are not computed.
     pub fn fixed_points(&self) -> Vec<f64> {
         match self {
             BetaFunction::Phi4SuperRenorm { dim, coefficient } => {
@@ -172,7 +225,10 @@ pub struct FixedPoint {
 }
 
 impl FixedPoint {
-    /// Gaussian (free theory) fixed point: all couplings = 0.
+    /// The Gaussian (free theory) fixed point: all couplings are zero.
+    ///
+    /// It is `Unstable` for `d < 4` and `Stable` for `d >= 4`, and its
+    /// single critical exponent is `ε = 4 - d`.
     pub fn gaussian(spatial_dim: usize) -> Self {
         let stability = if spatial_dim < 4 {
             FixedPointStability::Unstable
@@ -182,12 +238,16 @@ impl FixedPoint {
         Self {
             couplings: CouplingSpace::new(0.0, 0.0, 0.0),
             stability,
-            critical_exponents: vec![(4 - spatial_dim) as f64], // ε = 4 - d
+            critical_exponents: vec![4.0 - spatial_dim as f64], // ε = 4 - d
             name: "Gaussian".to_string(),
         }
     }
 
-    /// Wilson-Fisher fixed point in d = 4 - ε dimensions.
+    /// The Wilson-Fisher fixed point in `d = 4 - ε` dimensions.
+    ///
+    /// The coupling is `λ* = ε/3` to leading order in `ε`, the mass is the
+    /// leading mass correction `-ε λ*/2`, and the single critical exponent is
+    /// `-ε` (negative marks a relevant direction).
     pub fn wilson_fisher(epsilon: f64) -> Self {
         let lambda_star = epsilon / 3.0; // Leading order
         Self {
@@ -202,7 +262,10 @@ impl FixedPoint {
         }
     }
 
-    /// KPZ fixed point.
+    /// The KPZ fixed point.
+    ///
+    /// `Stable` for `d <= 2` and `Unstable` for `d > 2`; the single
+    /// critical exponent is `(2 - d)/2`.
     pub fn kpz(spatial_dim: usize) -> Self {
         Self {
             couplings: CouplingSpace::new(0.0, 1.0, 1.0),
@@ -211,12 +274,16 @@ impl FixedPoint {
             } else {
                 FixedPointStability::Unstable
             },
-            critical_exponents: vec![(2 - spatial_dim) as f64 / 2.0],
+            critical_exponents: vec![(2.0 - spatial_dim as f64) / 2.0],
             name: "KPZ".to_string(),
         }
     }
 
     /// Classify a perturbation as relevant, irrelevant, or marginal.
+    ///
+    /// The thresholds are `±0.01`: `exponent > 0.01` is `relevant`,
+    /// `exponent < -0.01` is `irrelevant`, and anything in between
+    /// (including exactly `0.0`) is `marginal`.
     pub fn classify_perturbation(&self, exponent: f64) -> &'static str {
         if exponent > 0.01 {
             "relevant"
@@ -242,7 +309,22 @@ pub struct RGFlow {
 }
 
 impl RGFlow {
-    /// Compute the RG flow by integrating the β-function.
+    /// Compute the RG flow by integrating the β-function with explicit Euler.
+    ///
+    /// The step size is `dt = t_max / n_steps` and the update is
+    /// `λ_{k+1} = λ_k + β(λ_k) dt`, `m²_{k+1} = m²_k (1 + 2 dt)` and
+    /// `σ²_{k+1} = σ²_k` (the noise coupling does not flow).
+    ///
+    /// The returned trajectory has `n_steps + 1` entries and the returned
+    /// scales have `n_steps + 1` entries, both starting at index 0.
+    ///
+    /// # Complexity
+    ///
+    /// `O(n_steps)` time and memory.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. `n_steps == 0` returns the initial point only.
     pub fn compute(
         initial: &CouplingSpace,
         beta: &BetaFunction,
@@ -282,6 +364,9 @@ impl RGFlow {
     }
 
     /// Does the flow approach a fixed point?
+    ///
+    /// Compares the **last** state of the trajectory with the fixed point in
+    /// the Euclidean coupling-space distance.
     pub fn approaches_fixed_point(&self, fp: &FixedPoint, tolerance: f64) -> bool {
         if let Some(last) = self.trajectory.last() {
             last.distance(&fp.couplings) < tolerance
@@ -290,8 +375,15 @@ impl RGFlow {
         }
     }
 
-    /// The correlation length exponent ν.
-    /// At a fixed point with critical exponent y: ν = 1/y.
+    /// The correlation length exponent `ν = 1/|y|`.
+    ///
+    /// `y` is the first critical exponent of the nearest of the two
+    /// built-in fixed points (Gaussian in `d = 1`, Wilson-Fisher with
+    /// `ε = 1`). The comparison is made against the **last** state of the
+    /// trajectory, so the result depends on where the flow ended.
+    ///
+    /// Returns `f64::INFINITY` when the exponent is zero or the trajectory is
+    /// empty.
     pub fn correlation_length_exponent(&self) -> f64 {
         if let Some(fp_exp) = self.find_nearest_fixed_point().critical_exponents.first() {
             if fp_exp.abs() > 0.001 {
@@ -304,18 +396,19 @@ impl RGFlow {
         }
     }
 
-    /// Find the nearest known fixed point.
+    /// Find the nearest of the two built-in fixed points.
+    ///
+    /// A NaN distance (which can only arise from a NaN coupling) compares as
+    /// equal, so this never panics.
     fn find_nearest_fixed_point(&self) -> FixedPoint {
         if let Some(last) = self.trajectory.last() {
-            let candidates = vec![
-                FixedPoint::gaussian(1),
-                FixedPoint::wilson_fisher(1.0),
-            ];
-            candidates.into_iter()
+            let candidates = vec![FixedPoint::gaussian(1), FixedPoint::wilson_fisher(1.0)];
+            candidates
+                .into_iter()
                 .min_by(|a, b| {
                     last.distance(&a.couplings)
                         .partial_cmp(&last.distance(&b.couplings))
-                        .unwrap()
+                        .unwrap_or(std::cmp::Ordering::Equal)
                 })
                 .unwrap_or(FixedPoint::gaussian(1))
         } else {
@@ -324,12 +417,21 @@ impl RGFlow {
     }
 }
 
-/// Coarse-graining step: integrate out modes in shell [Λ/b, Λ].
-pub fn coarse_grain(
-    state: &DVector<f64>,
-    grid_size: usize,
-    factor: usize,
-) -> DVector<f64> {
+/// Coarse-graining step: average each block of `factor` consecutive cells.
+///
+/// The output has `grid_size / factor` entries; entry `i` is the mean of
+/// `state[factor*i .. factor*i + factor]`, skipping indices that fall
+/// outside `state`.
+///
+/// If `factor <= 1` or `state.len() < factor` the state is returned
+/// unchanged. Note that `grid_size` and `state.len()` are independent
+/// arguments: the output length is decided by `grid_size`, the samples by
+/// `state`.
+///
+/// # Complexity
+///
+/// `O(grid_size)` time and memory.
+pub fn coarse_grain(state: &DVector<f64>, grid_size: usize, factor: usize) -> DVector<f64> {
     if factor <= 1 || state.len() < factor {
         return state.clone();
     }
@@ -348,9 +450,24 @@ pub fn coarse_grain(
     result
 }
 
-/// Rescale after coarse-graining (restore original grid size).
+/// Rescale after coarse-graining (restore the original grid size).
+///
+/// The output has `target_size` entries; entry `i` is taken from the source
+/// index `floor(i * n / target_size)`, clamped to `n - 1`. The mapping is
+/// a nearest-neighbour stretch, not an interpolation.
+///
+/// If `state.len() >= target_size` the state is returned unchanged. If
+/// `state` is empty the result is a zero vector of length `target_size`
+/// (there are no source samples to stretch).
+///
+/// # Complexity
+///
+/// `O(target_size)` time and memory.
 pub fn rescale(state: &DVector<f64>, target_size: usize) -> DVector<f64> {
     let n = state.len();
+    if n == 0 {
+        return DVector::zeros(target_size);
+    }
     if n >= target_size {
         return state.clone();
     }
@@ -395,24 +512,34 @@ mod tests {
 
     #[test]
     fn test_beta_phi4_gaussian() {
-        let beta = BetaFunction::Phi4SuperRenorm { dim: 3, coefficient: 3.0 };
+        let beta = BetaFunction::Phi4SuperRenorm {
+            dim: 3,
+            coefficient: 3.0,
+        };
         assert_relative_eq!(beta.evaluate(0.0), 0.0);
     }
 
     #[test]
     fn test_beta_phi4_fixed_points() {
-        let beta = BetaFunction::Phi4SuperRenorm { dim: 3, coefficient: 3.0 };
+        let beta = BetaFunction::Phi4SuperRenorm {
+            dim: 3,
+            coefficient: 3.0,
+        };
         let fps = beta.fixed_points();
         assert!(fps.contains(&0.0));
-        assert!(fps.iter().any(|&x| (x - 1.0/3.0).abs() < 0.01));
+        assert!(fps.iter().any(|&x| (x - 1.0 / 3.0).abs() < 0.01));
     }
 
     #[test]
     fn test_beta_wilson_fisher() {
-        let beta = BetaFunction::WilsonFisher { epsilon: 1.0, b: 3.0, c: 1.0 };
+        let beta = BetaFunction::WilsonFisher {
+            epsilon: 1.0,
+            b: 3.0,
+            c: 1.0,
+        };
         let fps = beta.fixed_points();
         assert!(fps.contains(&0.0));
-        assert!(fps.iter().any(|&x| (x - 1.0/3.0).abs() < 0.01));
+        assert!(fps.iter().any(|&x| (x - 1.0 / 3.0).abs() < 0.01));
     }
 
     #[test]
@@ -424,7 +551,9 @@ mod tests {
 
     #[test]
     fn test_beta_custom() {
-        let beta = BetaFunction::Custom { coefficients: vec![0.0, -1.0] };
+        let beta = BetaFunction::Custom {
+            coefficients: vec![0.0, -1.0],
+        };
         assert_relative_eq!(beta.evaluate(3.0), -3.0);
     }
 
@@ -459,7 +588,10 @@ mod tests {
     #[test]
     fn test_rg_flow_computation() {
         let initial = CouplingSpace::new(0.1, 0.1, 1.0);
-        let beta = BetaFunction::Phi4SuperRenorm { dim: 3, coefficient: 3.0 };
+        let beta = BetaFunction::Phi4SuperRenorm {
+            dim: 3,
+            coefficient: 3.0,
+        };
         let flow = RGFlow::compute(&initial, &beta, 5.0, 100);
         assert_eq!(flow.trajectory.len(), 101);
         assert_eq!(flow.scales.len(), 101);
@@ -469,15 +601,18 @@ mod tests {
     fn test_rg_flow_approaches_fp() {
         // Start near Wilson-Fisher FP
         let wf = FixedPoint::wilson_fisher(1.0);
-        let initial = CouplingSpace::new(
-            wf.couplings.mass,
-            wf.couplings.coupling,
-            wf.couplings.noise,
-        );
-        let beta = BetaFunction::WilsonFisher { epsilon: 1.0, b: 3.0, c: 0.0 };
+        let initial =
+            CouplingSpace::new(wf.couplings.mass, wf.couplings.coupling, wf.couplings.noise);
+        let beta = BetaFunction::WilsonFisher {
+            epsilon: 1.0,
+            b: 3.0,
+            c: 0.0,
+        };
         let flow = RGFlow::compute(&initial, &beta, 1.0, 100);
         // Should be near WF FP (β ≈ 0 at FP)
-        assert!(flow.approaches_fixed_point(&wf, 1.0) || flow.trajectory.last().unwrap().coupling > 0.0);
+        assert!(
+            flow.approaches_fixed_point(&wf, 1.0) || flow.trajectory.last().unwrap().coupling > 0.0
+        );
     }
 
     #[test]
@@ -505,7 +640,10 @@ mod tests {
     #[test]
     fn test_correlation_length_exponent() {
         let initial = CouplingSpace::new(0.1, 0.1, 1.0);
-        let beta = BetaFunction::Phi4SuperRenorm { dim: 3, coefficient: 3.0 };
+        let beta = BetaFunction::Phi4SuperRenorm {
+            dim: 3,
+            coefficient: 3.0,
+        };
         let flow = RGFlow::compute(&initial, &beta, 1.0, 50);
         let nu = flow.correlation_length_exponent();
         assert!(nu > 0.0);

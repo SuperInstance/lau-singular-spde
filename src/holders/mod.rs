@@ -6,11 +6,14 @@
 //! C^{α} for some regularity exponent α < 0 (it's a distribution!).
 //! After renormalization, the Wick-ordered solution gains regularity.
 
+use crate::spde::{classify_singularity, AgentSPDE, NonlinearityType, SingularityClass};
 use nalgebra::DVector;
-use serde::{Serialize, Deserialize};
-use crate::spde::{AgentSPDE, NonlinearityType, classify_singularity, SingularityClass};
+use serde::{Deserialize, Serialize};
 
-/// Hölder regularity result.
+/// A Hölder regularity estimate.
+///
+/// `exponent` is the leading-order Hölder exponent, `is_function` is
+/// `exponent > 0`, and `description` is a human-readable summary.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct HolderRegularity {
     /// The Hölder exponent α.
@@ -25,20 +28,41 @@ pub struct HolderRegularity {
 
 impl std::fmt::Display for HolderRegularity {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-        let kind = if self.is_function { "function" } else { "distribution" };
-        write!(f, "C^{{{:.2}}} ({}) — {}", self.exponent, kind, self.description)
+        let kind = if self.is_function {
+            "function"
+        } else {
+            "distribution"
+        };
+        write!(
+            f,
+            "C^{{{:.2}}} ({}) — {}",
+            self.exponent, kind, self.description
+        )
     }
 }
 
-/// Compute the theoretical Hölder exponent for an SPDE solution.
+/// Compute the Hölder exponent of an SPDE solution.
 ///
-/// For the stochastic heat equation ∂ₜu = Δu + ξ:
-/// - In d=1: u ∈ C^{-1/2-ε} → after integration: C^{1/2-ε} (barely a function!)
-/// - In d=2: u ∈ C^{-1-ε} (distribution)
-/// - In d=3: u ∈ C^{-3/2-ε} (worse distribution)
+/// # The formulas
 ///
-/// The key formula: regularity of u = regularity of ξ + 2 (heat kernel gains 2).
-/// And regularity of ξ = -(d/2 + 1) in space-time.
+/// With `d` the spatial dimension and `alpha_xi = -(d/2 + 1)` the
+/// space-time regularity of white noise, the linear solution has
+/// `alpha = alpha_xi + 2 = 1 - d/2`. The nonlinear cases subtract a loss:
+///
+/// | nonlinearity | exponent | loss |
+/// |---|---|---|
+/// | `Linear` | `1 - d/2` | 0 |
+/// | `Quadratic`, `GradientSquared` | `1/2 - d/2` | 0.5 |
+/// | `Cubic` | `-d/2` | 1.0 |
+/// | `Polynomial(k)` | `1 - d/2 - (k-1)/2` | `(k-1)/2` |
+///
+/// The losses `0.5` and `1.0` are **hard-coded heuristic constants**: they
+/// are not derived from a subcriticality analysis of the modelled
+/// distribution, and they are not the exponents of the corresponding
+/// universality classes. The `epsilon` loss of the rigorous statement is
+/// dropped: the returned value is the leading-order limit.
+///
+/// `is_function` is `true` exactly when the exponent is strictly positive.
 pub fn holder_exponent(spatial_dim: usize, nonlinearity: NonlinearityType) -> HolderRegularity {
     let noise_regularity = -(spatial_dim as f64 / 2.0 + 1.0);
     let linear_regularity = noise_regularity + 2.0;
@@ -81,17 +105,32 @@ pub fn holder_exponent(spatial_dim: usize, nonlinearity: NonlinearityType) -> Ho
                 exponent: regularity,
                 is_function: regularity > 0.0,
                 spatial_dim,
-                description: format!(
-                    "Degree-{} polynomial: loss of {:.1}", deg, loss
-                ),
+                description: format!("Degree-{} polynomial: loss of {:.1}", deg, loss),
             }
         }
     }
 }
 
-/// Compute empirical Hölder exponent from a trajectory.
+/// A roughness proxy computed from a trajectory.
 ///
-/// Uses the method: α ≈ log(ratio of increments) / log(scale ratio).
+/// # What it computes
+///
+/// The mean of `ln(|u_{t+1,i} - u_{t,i}| / |u_{t+2,i} - u_{t+1,i}|)` over all
+/// consecutive triples and grid points whose two increments are both above
+/// `1e-10`.
+///
+/// # What it is not
+///
+/// It is **not** an estimate of a Hölder exponent: the classical estimator is
+/// `ln|u(x+h) - u(x)| / ln h`, and this function divides by a ratio of
+/// increments rather than by a ratio of scales. The two differ by a sign in
+/// the usual convention, and the values here are not on the Hölder scale.
+/// A constant trajectory and a linear ramp both give exactly `0.0` (equal
+/// successive increments), which is why the value cannot be read as an
+/// exponent.
+///
+/// Returns `0.0` when the trajectory has fewer than three frames, when the
+/// frames have zero length, or when no increment exceeds the `1e-10` floor.
 pub fn empirical_holder_exponent(trajectory: &[DVector<f64>]) -> f64 {
     if trajectory.len() < 3 {
         return 0.0;
@@ -103,7 +142,11 @@ pub fn empirical_holder_exponent(trajectory: &[DVector<f64>]) -> f64 {
 
     for t in 0..trajectory.len() - 2 {
         #[allow(clippy::needless_range_loop)]
-        for i in 0..n.min(trajectory[t].len()).min(trajectory[t + 1].len()).min(trajectory[t + 2].len()) {
+        for i in 0..n
+            .min(trajectory[t].len())
+            .min(trajectory[t + 1].len())
+            .min(trajectory[t + 2].len())
+        {
             let inc1 = (trajectory[t + 1][i] - trajectory[t][i]).abs();
             let inc2 = (trajectory[t + 2][i] - trajectory[t + 1][i]).abs();
             if inc1 > 1e-10 && inc2 > 1e-10 {
@@ -122,7 +165,14 @@ pub fn empirical_holder_exponent(trajectory: &[DVector<f64>]) -> f64 {
     sum_ratios / count as f64
 }
 
-/// Hölder semi-norm: [u]_{C^α} = sup |u(x) - u(y)| / |x - y|^α
+/// The Hölder semi-norm `[u]_{C^alpha} = sup |u(x) - u(y)| / |x - y|^alpha`.
+///
+/// The supremum is taken over **adjacent grid points only**, with the
+/// forward difference `(values[i+1] - values[i])` divided by `dx^alpha`.
+///
+/// Returns `0.0` for fewer than two values. When `dx^alpha` is zero (which
+/// happens for `dx == 0` and `alpha > 0`) that pair is skipped rather than
+/// divided by.
 pub fn holder_seminorm(values: &DVector<f64>, alpha: f64, dx: f64) -> f64 {
     let n = values.len();
     if n < 2 {
@@ -140,29 +190,45 @@ pub fn holder_seminorm(values: &DVector<f64>, alpha: f64, dx: f64) -> f64 {
     max_ratio
 }
 
-/// Regularity table: for each spatial dimension, what's the maximum
-/// nonlinearity degree that yields a classical solution?
+/// The regularity table for `d = 1, 2, 3, 4` and the linear, quadratic and
+/// cubic nonlinearities.
+///
+/// The returned vector has 12 entries, ordered by increasing `d` and then
+/// linear, quadratic, cubic within each `d`.
 pub fn regularity_table() -> Vec<HolderRegularity> {
     let mut table = Vec::new();
     for d in 1..=4 {
-        for nl in &[NonlinearityType::Linear, NonlinearityType::Quadratic, NonlinearityType::Cubic] {
+        for nl in &[
+            NonlinearityType::Linear,
+            NonlinearityType::Quadratic,
+            NonlinearityType::Cubic,
+        ] {
             table.push(holder_exponent(d, *nl));
         }
     }
     table
 }
 
-/// Check if an SPDE needs renormalization based on its regularity.
+/// Does this SPDE need renormalization?
+///
+/// The rule is `true` when the theoretical Hölder exponent is not strictly
+/// positive (the solution is not a function) **or** when the singularity
+/// classifier returns [SingularityClass::Singular]. Both tests use the same
+/// closed-form exponents described in `holder_exponent`.
 pub fn needs_renormalization(spde: &AgentSPDE) -> bool {
     let regularity = holder_exponent(spde.spatial_dim, spde.nonlinearity);
-    !regularity.is_function || matches!(classify_singularity(spde, spde.spatial_dim), SingularityClass::Singular)
+    !regularity.is_function
+        || matches!(
+            classify_singularity(spde, spde.spatial_dim),
+            SingularityClass::Singular
+        )
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use nalgebra::DMatrix;
     use approx::*;
+    use nalgebra::DMatrix;
 
     #[test]
     fn test_holder_exponent_linear_1d() {
@@ -259,10 +325,13 @@ mod tests {
     #[test]
     fn test_needs_renormalization_linear() {
         let spde = AgentSPDE {
-            dimension: 1, spatial_dim: 1,
+            dimension: 1,
+            spatial_dim: 1,
             diffusion: DMatrix::identity(1, 1),
             nonlinearity: NonlinearityType::Linear,
-            noise_intensity: 1.0, mass: 1.0, coupling: 0.0,
+            noise_intensity: 1.0,
+            mass: 1.0,
+            coupling: 0.0,
         };
         assert!(!needs_renormalization(&spde));
     }
@@ -270,10 +339,13 @@ mod tests {
     #[test]
     fn test_needs_renormalization_singular() {
         let spde = AgentSPDE {
-            dimension: 1, spatial_dim: 1,
+            dimension: 1,
+            spatial_dim: 1,
             diffusion: DMatrix::identity(1, 1),
             nonlinearity: NonlinearityType::Cubic,
-            noise_intensity: 1.0, mass: 1.0, coupling: 1.0,
+            noise_intensity: 1.0,
+            mass: 1.0,
+            coupling: 1.0,
         };
         assert!(needs_renormalization(&spde));
     }

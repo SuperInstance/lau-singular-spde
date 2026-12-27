@@ -7,13 +7,11 @@
 //! This module maps PLATO agent types to their SPDE classification and
 //! determines which ones need the full renormalization machinery.
 
+use crate::holders::{holder_exponent, needs_renormalization, HolderRegularity};
+use crate::spde::{classify_singularity, AgentSPDE, NonlinearityType, SingularityClass};
+use crate::universal::{classify_universal, UniversalClass};
 use nalgebra::DMatrix;
-use serde::{Serialize, Deserialize};
-use crate::spde::{
-    AgentSPDE, NonlinearityType, SingularityClass, classify_singularity,
-};
-use crate::universal::{UniversalClass, classify_universal};
-use crate::holders::{HolderRegularity, needs_renormalization, holder_exponent};
+use serde::{Deserialize, Serialize};
 
 /// PLATO agent types with their learning dynamics classification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -79,6 +77,18 @@ pub struct PlatoClassification {
 }
 
 /// Map a PLATO agent type to its SPDE representation.
+///
+/// This is a fixed table: the diffusion matrix is always the identity, the
+/// spatial dimension is always 1, and only the nonlinearity, the noise
+/// intensity, the mass and the coupling depend on the agent type. The
+/// `dimension` of the returned structure is `grid_size` times a per-type
+/// factor (1, 2, 5 or 10); the factor is the number of coupled fields the
+/// agent type is modelled with, and the solver ignores it (it works on one
+/// field of `grid_size` entries).
+///
+/// # Complexity
+///
+/// O(grid_size^2) time and memory, for the identity diffusion matrix.
 pub fn agent_to_spde(agent_type: PlatoAgentType, grid_size: usize) -> AgentSPDE {
     match agent_type {
         PlatoAgentType::GradientDescent => AgentSPDE {
@@ -174,8 +184,20 @@ pub fn agent_to_spde(agent_type: PlatoAgentType, grid_size: usize) -> AgentSPDE 
     }
 }
 
-/// Classify a PLATO agent: determine its singularity, universality class, and
-/// whether renormalization is needed.
+/// Classify a PLATO agent: its singularity, universality class, and whether
+/// renormalization is needed.
+///
+/// `needs_renormalization`, `singularity`, `universal_class` and `regularity`
+/// are all **computed** from the SPDE of the agent type. `wick_order` is
+/// **not**: it is a fixed per-agent-type table (the Wick order one would use
+/// for that nonlinearity), and it can disagree with the computed
+/// classification - the `Attention` agent is assigned order 4 while its
+/// `Polynomial(4)` nonlinearity is classified as `Singular` in every
+/// dimension.
+///
+/// # Complexity
+///
+/// O(grid_size^2) time and memory, for the identity diffusion matrix.
 pub fn classify_agent(agent_type: PlatoAgentType, grid_size: usize) -> PlatoClassification {
     let spde = agent_to_spde(agent_type, grid_size);
     let singularity = classify_singularity(&spde, spde.spatial_dim);
@@ -184,16 +206,45 @@ pub fn classify_agent(agent_type: PlatoAgentType, grid_size: usize) -> PlatoClas
     let needs_ren = needs_renormalization(&spde);
 
     let (wick_order, description) = match agent_type {
-        PlatoAgentType::GradientDescent => (0, "Linear dynamics: classical solution exists".to_string()),
-        PlatoAgentType::NaturalGradient => (2, "Quadratic nonlinearity: needs Wick ordering of u²".to_string()),
-        PlatoAgentType::MirrorDescent => (3, "Cubic nonlinearity: Allen-Cahn phase transitions, needs :u³:".to_string()),
-        PlatoAgentType::PolicyGradient => (2, "KPZ-type growth dynamics: gradient squared needs renormalization".to_string()),
-        PlatoAgentType::ActorCritic => (3, "Coupled cubic dynamics: Φ⁴-type, needs full Wick ordering".to_string()),
-        PlatoAgentType::MetaLearner => (2, "Quadratic learning rate adaptation: Wick ordering of u²".to_string()),
-        PlatoAgentType::Ensemble => (3, "Multi-agent Φ⁴ critical dynamics: full renormalization needed".to_string()),
-        PlatoAgentType::Attention => (4, "Quartic nonlinearity: higher-order Wick ordering required".to_string()),
-        PlatoAgentType::Bayesian => (0, "Linear Bayesian updates: no renormalization needed".to_string()),
-        PlatoAgentType::Evolutionary => (2, "KPZ growth in population space: gradient squared renormalization".to_string()),
+        PlatoAgentType::GradientDescent => {
+            (0, "Linear dynamics: classical solution exists".to_string())
+        }
+        PlatoAgentType::NaturalGradient => (
+            2,
+            "Quadratic nonlinearity: needs Wick ordering of u²".to_string(),
+        ),
+        PlatoAgentType::MirrorDescent => (
+            3,
+            "Cubic nonlinearity: Allen-Cahn phase transitions, needs :u³:".to_string(),
+        ),
+        PlatoAgentType::PolicyGradient => (
+            2,
+            "KPZ-type growth dynamics: gradient squared needs renormalization".to_string(),
+        ),
+        PlatoAgentType::ActorCritic => (
+            3,
+            "Coupled cubic dynamics: Φ⁴-type, needs full Wick ordering".to_string(),
+        ),
+        PlatoAgentType::MetaLearner => (
+            2,
+            "Quadratic learning rate adaptation: Wick ordering of u²".to_string(),
+        ),
+        PlatoAgentType::Ensemble => (
+            3,
+            "Multi-agent Φ⁴ critical dynamics: full renormalization needed".to_string(),
+        ),
+        PlatoAgentType::Attention => (
+            4,
+            "Quartic nonlinearity: higher-order Wick ordering required".to_string(),
+        ),
+        PlatoAgentType::Bayesian => (
+            0,
+            "Linear Bayesian updates: no renormalization needed".to_string(),
+        ),
+        PlatoAgentType::Evolutionary => (
+            2,
+            "KPZ growth in population space: gradient squared renormalization".to_string(),
+        ),
     };
 
     PlatoClassification {
@@ -208,15 +259,44 @@ pub fn classify_agent(agent_type: PlatoAgentType, grid_size: usize) -> PlatoClas
     }
 }
 
-/// Classify all PLATO agents and return the full report.
+/// Classify all ten PLATO agent types, in the order
+/// GradientDescent, NaturalGradient, MirrorDescent, PolicyGradient,
+/// ActorCritic, MetaLearner, Ensemble, Attention, Bayesian, Evolutionary.
+///
+/// # Complexity
+///
+/// O(10 * grid_size^2) time and memory.
 pub fn classify_all_agents(grid_size: usize) -> Vec<PlatoClassification> {
     use PlatoAgentType::*;
-    let agents = [GradientDescent, NaturalGradient, MirrorDescent, PolicyGradient,
-                  ActorCritic, MetaLearner, Ensemble, Attention, Bayesian, Evolutionary];
-    agents.iter().map(|&a| classify_agent(a, grid_size)).collect()
+    let agents = [
+        GradientDescent,
+        NaturalGradient,
+        MirrorDescent,
+        PolicyGradient,
+        ActorCritic,
+        MetaLearner,
+        Ensemble,
+        Attention,
+        Bayesian,
+        Evolutionary,
+    ];
+    agents
+        .iter()
+        .map(|&a| classify_agent(a, grid_size))
+        .collect()
 }
 
-/// Get only the singular agents (those needing renormalization).
+/// The subset of `classify_all_agents` that needs renormalization.
+///
+/// With the table in `agent_to_spde` this is the eight agent types
+/// `NaturalGradient`, `MirrorDescent`, `PolicyGradient`, `ActorCritic`,
+/// `MetaLearner`, `Ensemble`, `Attention` and `Evolutionary`; the two
+/// remaining types (`GradientDescent`, `Bayesian`) are linear and need
+/// nothing.
+///
+/// # Complexity
+///
+/// O(10 * grid_size^2) time and memory.
 pub fn singular_agents(grid_size: usize) -> Vec<PlatoClassification> {
     classify_all_agents(grid_size)
         .into_iter()
@@ -224,7 +304,10 @@ pub fn singular_agents(grid_size: usize) -> Vec<PlatoClassification> {
         .collect()
 }
 
-/// Summary statistics of PLATO agent classification.
+/// Summary statistics of a list of PLATO classifications.
+///
+/// `class_distribution` is keyed by the `Display` form of the universal
+/// class, e.g. `"KPZ (Growth)"`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PlatoSummary {
     /// Total agents classified.
@@ -240,7 +323,11 @@ pub struct PlatoSummary {
 }
 
 impl PlatoSummary {
-    /// Compute summary from classifications.
+    /// Compute the summary from a list of classifications.
+    ///
+    /// # Complexity
+    ///
+    /// O(n) time, where n is the number of classifications.
     pub fn from_classifications(classifications: &[PlatoClassification]) -> Self {
         let mut class_dist = std::collections::HashMap::new();
         let mut max_wick = 0;
@@ -251,7 +338,9 @@ impl PlatoSummary {
                 singular += 1;
             }
             max_wick = max_wick.max(c.wick_order);
-            *class_dist.entry(format!("{}", c.universal_class)).or_insert(0) += 1;
+            *class_dist
+                .entry(format!("{}", c.universal_class))
+                .or_insert(0) += 1;
         }
 
         Self {
@@ -348,7 +437,10 @@ mod tests {
 
     #[test]
     fn test_agent_type_display() {
-        assert_eq!(format!("{}", PlatoAgentType::GradientDescent), "Gradient Descent");
+        assert_eq!(
+            format!("{}", PlatoAgentType::GradientDescent),
+            "Gradient Descent"
+        );
         assert_eq!(format!("{}", PlatoAgentType::ActorCritic), "Actor-Critic");
     }
 

@@ -10,15 +10,32 @@
 //! This is exactly the BPHZ renormalization in Hairer's framework.
 
 use nalgebra::DVector;
-use serde::{Serialize, Deserialize};
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// Wick-ordered product representation.
+///
+/// # Conventions
+///
+/// - `order` is `n` in `:u^n:`.
+/// - `variance` is `σ²`, the variance of the Gaussian `u` that is being
+///   Wick-ordered. It must be `≥ 0`; a negative value has no square root and
+///   produces `NaN` for `order >= 5`.
+/// - `subtraction_coefficients` holds the coefficients of the **probabilists'
+///   Hermite polynomial** `H_n` (see [`WickProduct::new`]), not a list of
+///   counter-terms `C_j`.
+/// - `expectation_values` is never populated by the crate; it is a
+///   caller-owned scratch map for the divergent moments `⟨u^k⟩`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WickProduct {
     /// The order of the Wick product (e.g., 2 for :u²:).
     pub order: usize,
-    /// Subtract terms: :u^n: = u^n - C₁ u^{n-2} - C₂ u^{n-4} - ...
+    /// Coefficients of the probabilists' Hermite polynomial `H_n`.
+    ///
+    /// For `n >= 2` the vector is `[c_n, c_{n-1}, ..., c_1]` where
+    /// `H_n(x) = Σ_{k=0}^{n} c_k x^k`; the leading entry `c_n` is always
+    /// `1.0`. The constant term `c_0` is **not** stored. For `n == 0` the
+    /// vector is `[1.0]` and for `n == 1` it is empty.
     pub subtraction_coefficients: Vec<f64>,
     /// Expectation values ⟨u^k⟩ needed for renormalization.
     pub expectation_values: BTreeMap<usize, f64>,
@@ -26,6 +43,11 @@ pub struct WickProduct {
 
 impl WickProduct {
     /// Create a Wick-ordered product of given order.
+    ///
+    /// The subtraction coefficients are the coefficients of the probabilists'
+    /// Hermite polynomial `H_n`, which is defined by
+    /// `H_0 = 1`, `H_1 = x` and `H_n = x H_{n-1} - (n-1) H_{n-2}`. In
+    /// closed form `:u^n: = H_n(u/σ) σ^n` for `σ > 0`.
     pub fn new(order: usize) -> Self {
         let subtraction_coefficients = Self::compute_subtractions(order);
         Self {
@@ -35,10 +57,9 @@ impl WickProduct {
         }
     }
 
-    /// Compute the subtraction coefficients using Hermite polynomial recursion.
+    /// Compute the Hermite coefficients of `H_n`, highest power first.
     ///
-    /// :u^n: = H_n(u/σ) · σ^n where H_n is the n-th Hermite polynomial.
-    /// The subtractions follow from H_n(x) = x^n - (n choose 2) x^{n-2} + ...
+    /// Uses the recursion `H_n(x) = x H_{n-1}(x) - (n-1) H_{n-2}(x)`.
     fn compute_subtractions(order: usize) -> Vec<f64> {
         if order == 0 {
             return vec![1.0];
@@ -47,17 +68,7 @@ impl WickProduct {
             return vec![];
         }
 
-        // Use Hermite polynomials: H_n(x) = x·H_{n-1}(x) - (n-1)·H_{n-2}(x)
-        // Coefficients of x^k in H_n
-        let mut coeffs: Vec<f64> = vec![0.0; order + 1];
-        coeffs[order] = 1.0; // H_1 = x (for order=1, this would be set)
-        coeffs[0] = 1.0; // H_0 = 1
-
-        if order == 1 {
-            return vec![];
-        }
-
-        // Build up H_n iteratively
+        // Build up H_n iteratively; index k holds the coefficient of x^k.
         let mut h_prev2: Vec<f64> = vec![1.0]; // H_0
         let mut h_prev1: Vec<f64> = vec![0.0, 1.0]; // H_1
 
@@ -75,12 +86,23 @@ impl WickProduct {
             h_prev1 = h_n;
         }
 
-        // The subtraction coefficients are the negative of lower-order coefficients
-        let result: Vec<f64> = h_prev1.iter().skip(1).rev().cloned().collect();
-        result
+        // Coefficients of x^n, x^{n-1}, ..., x^1 (the constant term is dropped).
+        h_prev1.iter().skip(1).rev().cloned().collect()
     }
 
-    /// Compute the Wick product value for a given u and variance σ².
+    /// Compute the Wick product value for a given `u` and variance `σ²`.
+    ///
+    /// For `σ² > 0` this is `H_n(u/σ) σ^n` for every order, and for
+    /// `σ² == 0` it is `u^n` (the `σ -> 0` limit), with `:u^0: = 1`.
+    ///
+    /// # Complexity
+    ///
+    /// `O(n)` time for `order >= 5`, `O(1)` otherwise.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. A negative `variance` yields `NaN` for `order >= 5`
+    /// (the closed forms for `order <= 4` stay finite).
     pub fn evaluate(&self, u: f64, variance: f64) -> f64 {
         let sigma = variance.sqrt();
         match self.order {
@@ -93,8 +115,13 @@ impl WickProduct {
                 u * u * u * u - 6.0 * variance * u * u + 3.0 * s2
             }
             n => {
-                // General: use Hermite polynomials
-                self.evaluate_hermite(u, sigma, n)
+                if variance <= 0.0 {
+                    // σ = 0 limit: every subtraction term vanishes.
+                    u.powi(n as i32)
+                } else {
+                    // General: use Hermite polynomials
+                    self.evaluate_hermite(u, sigma, n)
+                }
             }
         }
     }
@@ -133,6 +160,26 @@ fn hermite_poly(x: f64, n: usize) -> f64 {
 }
 
 /// Renormalization constants for Φ⁴ theory.
+///
+/// # What this is, and what it is not
+///
+/// These are **one-loop counter-terms computed from a closed-form rule**, not
+/// the BPHZ renormalisation of Hairer's regularity structures. There is no
+/// diagram expansion, no subtraction of a modelled distribution, and no
+/// subtraction scheme: the constants are fixed functions of
+/// `(d, m, λ, Λ)`.
+///
+/// # Conventions
+///
+/// - `cutoff` is the ultraviolet cutoff `Λ`.
+/// - `spatial_dim` is the number of spatial dimensions `d`.
+/// - The mass counter-term is
+///   `δm² = λ Λ^{d-2} / ((d-2) (2π)^{d/2})` for `d > 2`, i.e. it carries
+///   the one-loop tadpole ultraviolet power `Λ^{d-2}`. The prefactor uses the
+///   normalisation `1/(2π)^{d/2}`; it is a convention, not the `MS-bar`
+///   scheme.
+/// - The coupling counter-term is `δλ = 3 λ² Λ^{d-4} / (2π)^{d/2}` for
+///   `2 < d < 4` and `0` otherwise.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Phi4Renormalization {
     /// Mass renormalization δm².
@@ -148,18 +195,30 @@ pub struct Phi4Renormalization {
 }
 
 impl Phi4Renormalization {
-    /// Compute renormalization constants for Φ⁴ in d dimensions with cutoff Λ.
+    /// Compute renormalization constants for Φ⁴ in `d` dimensions with cutoff `Λ`.
     ///
-    /// In d < 4, the theory is super-renormalizable:
-    /// Only finitely many divergent diagrams need renormalization.
+    /// In `d < 4` the theory is super-renormalizable: only finitely many
+    /// divergent diagrams need renormalization.
+    ///
+    /// # Complexity
+    ///
+    /// `O(1)`.
+    ///
+    /// # Panics
+    ///
+    /// Never panics. `mass == 0` with `0 < d <= 2` gives an infinite mass
+    /// counter-term (the convergent integral `∫ dp/(p² + m²)` has a mass
+    /// singularity), and `cutoff == 0` gives zero.
     pub fn compute(spatial_dim: usize, mass: f64, coupling: f64, cutoff: f64) -> Self {
         let d = spatial_dim as f64;
 
         // One-loop mass renormalization (tadpole diagram)
         // δm² ~ λ · ∫^{Λ} dp/(p² + m²) ~ λ · Λ^{d-2} (for d > 2)
         let mass_counterterm = if d > 2.0 {
-            coupling * (cutoff.powf(d - 2.0) / (2.0 * std::f64::consts::PI).powf(d / 2.0))
-                * gamma_integral(d, mass, cutoff)
+            // The radial integral Λ^{d-2}/(d-2) already carries the full
+            // Λ^{d-2} ultraviolet power of the tadpole; the prefactor below
+            // is only the normalisation 1/(2π)^{d/2}.
+            coupling * gamma_integral(d, mass, cutoff) / (2.0 * std::f64::consts::PI).powf(d / 2.0)
         } else if d > 0.0 {
             // For d < 2: integral converges, ∫ dp/(p²+m²) ~ π/m
             coupling / (mass * (2.0 * std::f64::consts::PI).powf(d / 2.0))
@@ -187,18 +246,21 @@ impl Phi4Renormalization {
         }
     }
 
-    /// The renormalized mass m²_R = m² + δm².
+    /// The renormalized mass `m²_R = m² + δm²`.
     pub fn renormalized_mass(&self, bare_mass: f64) -> f64 {
         bare_mass + self.mass_counterterm
     }
 
-    /// The renormalized coupling λ_R = λ + δλ.
+    /// The renormalized coupling `λ_R = λ + δλ`.
     pub fn renormalized_coupling(&self, bare_coupling: f64) -> f64 {
         bare_coupling + self.coupling_counterterm
     }
 }
 
-/// Compute the momentum integral Γ(d, m, Λ) approximately.
+/// Compute the radial momentum integral `Γ(d, m, Λ) = ∫_0^Λ p^{d-1}/(p² + m²) dp`.
+///
+/// For `d > 2` the ultraviolet part `Λ^{d-2}/(d-2)` is used; for `d <= 2`
+/// the convergent form `½ ln(1 + Λ²/m²)` is used.
 fn gamma_integral(d: f64, m: f64, cutoff: f64) -> f64 {
     // ∫₀^Λ p^{d-1} / (p² + m²) dp ≈ Λ^{d-2}/(d-2) for large Λ, d > 2
     if d > 2.0 {
@@ -210,9 +272,18 @@ fn gamma_integral(d: f64, m: f64, cutoff: f64) -> f64 {
 
 /// Renormalized SPDE: the Wick-ordered version of an agent SPDE.
 ///
-/// ∂ₜφ = Δφ - m²φ - λ:φ³: + σξ
+/// `∂ₜφ = Δφ - m²φ - λ:φ³: + σξ`
 ///
-/// This is well-defined even when φ is a distribution.
+/// This is well-defined even when `φ` is a distribution.
+///
+/// # What is and is not renormalised
+///
+/// The **only** renormalisation performed here is the Wick ordering
+/// `:φ³: = φ³ - 3C φ` with the single constant `C = wick_constant`.
+/// There is no mass counter-term in the evolution equation, no field
+/// renormalisation and no BPHZ subtraction; `renormalization` carries the
+/// one-loop `Φ⁴` counter-terms for inspection but does not feed them back
+/// into the dynamics.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RenormalizedSPDE {
     /// Original mass parameter.
@@ -228,7 +299,16 @@ pub struct RenormalizedSPDE {
 }
 
 impl RenormalizedSPDE {
-    /// Create a Wick-ordered Φ⁴ SPDE.
+    /// Create a Wick-ordered `Φ⁴` SPDE.
+    ///
+    /// The Wick constant is `C = δm² / λ`, so it vanishes when
+    /// `coupling == 0`. The divisor is clamped at `1e-10`, so for
+    /// `0 < coupling < 1e-10` the value of `C` is not the ratio
+    /// `δm² / λ`; use `coupling >= 1e-10` for that identity to hold.
+    ///
+    /// # Panics
+    ///
+    /// Never panics.
     pub fn new(mass: f64, coupling: f64, noise: f64, spatial_dim: usize, cutoff: f64) -> Self {
         let renormalization = Phi4Renormalization::compute(spatial_dim, mass, coupling, cutoff);
         // The Wick constant C = ∫ dp/(p² + m²) (regularized at cutoff)
@@ -243,7 +323,15 @@ impl RenormalizedSPDE {
         }
     }
 
-    /// Apply Wick-ordered nonlinearity: :φ³: = φ³ - 3Cφ
+    /// Apply the Wick-ordered nonlinearity `:φ³: = φ³ - 3Cφ`.
+    ///
+    /// # Complexity
+    ///
+    /// `O(n)` time and `O(n)` memory.
+    ///
+    /// # Panics
+    ///
+    /// Never panics; the input length is preserved.
     pub fn wick_nonlinearity(&self, phi: &DVector<f64>) -> DVector<f64> {
         let c = self.wick_constant;
         let mut result = phi.clone();
@@ -251,7 +339,20 @@ impl RenormalizedSPDE {
         result
     }
 
-    /// Full renormalized dynamics step.
+    /// One explicit Euler step of the renormalized dynamics.
+    ///
+    /// The update is
+    /// `u_{k+1} = u_k + dt (L u_k - m² u_k - λ (:u_k³:)) + σ √dt ξ_k`,
+    /// where `ξ_k` is the `noise` vector (already to be used unscaled).
+    ///
+    /// # Complexity
+    ///
+    /// `O(n²)` time (one dense matrix-vector product) and `O(n)` extra memory.
+    ///
+    /// # Panics
+    ///
+    /// Panics if `state.len()`, `laplacian.nrows()` and `noise.len()` do
+    /// not all agree.
     pub fn step(
         &self,
         state: &DVector<f64>,
@@ -266,9 +367,22 @@ impl RenormalizedSPDE {
     }
 }
 
-/// Compute the Wick constant C_ε for a mollified noise at scale ε.
+/// Compute the Wick constant `C_ε` for a mollified noise at scale `ε`.
 ///
-/// C_ε = ∫ ρ_ε(y)² G(y) dy → ∞ as ε → 0 (the UV divergence).
+/// `C_ε = ∫ ρ_ε(y)² G(y) dy` diverges as `ε -> 0`; the ultraviolet power
+/// depends on the dimension:
+///
+/// - `d > 2`: `C_ε = ε^{-(d-2)} / (4π)` (power divergence).
+/// - `d == 2`: `C_ε = ln(1/ε) / (2π)` (logarithmic divergence).
+/// - `d < 2`: `C_ε = 1 / (ε (1 + m ε))` (the `ε -> 0` limit is `∞`).
+///
+/// For `d == 2` and `ε == 1` the value is exactly `0`, because
+/// `ln(1) == 0`.
+///
+/// # Panics
+///
+/// Never panics. `ε == 0` yields `+∞`; `ε < 0` yields `NaN` for the
+/// power-law branch.
 pub fn wick_constant_mollified(epsilon: f64, mass: f64, spatial_dim: usize) -> f64 {
     let d = spatial_dim as f64;
     // C_ε ≈ ε^{-(d-2)} for d > 2, log(1/ε) for d = 2
@@ -425,6 +539,6 @@ mod tests {
         // ∫ H_n(x) H_m(x) e^{-x²/2} dx = n! √(2π) δ_{nm}
         // Just check some values
         assert_relative_eq!(hermite_poly(0.0, 2), -1.0); // H_2(0) = -1
-        assert_relative_eq!(hermite_poly(0.0, 4), 3.0);  // H_4(0) = 3
+        assert_relative_eq!(hermite_poly(0.0, 4), 3.0); // H_4(0) = 3
     }
 }

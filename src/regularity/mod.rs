@@ -8,12 +8,13 @@
 //! The key insight: agent learning dynamics can be formulated as fixed points
 //! of a reconstruction operator acting on modelled distributions.
 
-use nalgebra::DVector;
+use crate::spde::{AgentSPDE, NonlinearityType};
 #[cfg(test)]
 use nalgebra::DMatrix;
-use serde::{Serialize, Deserialize};
+use nalgebra::DVector;
+use rand::SeedableRng;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use crate::spde::{AgentSPDE, NonlinearityType};
 
 /// A symbol in the regularity structure, representing an abstract basis element.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,8 +28,15 @@ pub struct Symbol {
 }
 
 impl Symbol {
+    /// A symbol with a name, a regularity exponent and a polynomial degree.
+    ///
+    /// `poly_degree == 0` marks a non-polynomial symbol.
     pub fn new(name: &str, regularity: f64, poly_degree: usize) -> Self {
-        Self { name: name.to_string(), regularity, poly_degree }
+        Self {
+            name: name.to_string(),
+            regularity,
+            poly_degree,
+        }
     }
 
     /// The canonical noise symbol Ξ with regularity -(d/2 + 1).
@@ -71,22 +79,34 @@ pub struct ModelledDistribution {
 }
 
 impl ModelledDistribution {
+    /// An empty modelled distribution of the given regularity level.
     pub fn new(regularity: f64) -> Self {
-        Self { coefficients: BTreeMap::new(), regularity }
+        Self {
+            coefficients: BTreeMap::new(),
+            regularity,
+        }
     }
 
     /// Add a coefficient for a symbol.
+    ///
+    /// A symbol that is already present has its coefficient **replaced**, not
+    /// added.
     pub fn with(mut self, symbol: &Symbol, coeff: f64) -> Self {
         self.coefficients.insert(symbol.name.clone(), coeff);
         self
     }
 
-    /// Get coefficient for a symbol.
+    /// Get the coefficient of a symbol, or `0.0` if it is absent.
     pub fn get(&self, symbol: &Symbol) -> f64 {
         *self.coefficients.get(&symbol.name).unwrap_or(&0.0)
     }
 
-    /// Add two modelled distributions (same regularity).
+    /// Add two modelled distributions.
+    ///
+    /// Coefficients of symbols present in only one operand are copied over.
+    /// The regularity of the result is that of `self`; `other`'s regularity
+    /// is ignored, so the caller is responsible for adding elements of equal
+    /// regularity.
     pub fn add(&self, other: &ModelledDistribution) -> ModelledDistribution {
         let mut result = self.clone();
         for (k, v) in &other.coefficients {
@@ -95,7 +115,7 @@ impl ModelledDistribution {
         result
     }
 
-    /// Scale a modelled distribution.
+    /// Multiply every coefficient by `factor`; the regularity is unchanged.
     pub fn scale(&self, factor: f64) -> ModelledDistribution {
         let mut result = self.clone();
         for v in result.coefficients.values_mut() {
@@ -125,7 +145,46 @@ impl Model {
     /// Build the canonical model for a given SPDE.
     ///
     /// Constructs the symbol hierarchy: Ξ → I(Ξ) → I(Ξ)² → I(I(Ξ)²) → ...
+    ///
+    /// The concrete values are drawn from the thread-local RNG and are
+    /// therefore **not** reproducible; use [`Model::build_seeded`] for a
+    /// reproducible model.
+    ///
+    /// The value stored for `I(Ξ)` is **not** a heat-kernel convolution: it
+    /// is the noise vector smoothed by two passes of the `[1/4, 1/2, 1/4]`
+    /// binomial filter (see `smooth_vector`). It is an approximation of the
+    /// heat-kernel smoothing, chosen because it is exact to implement and
+    /// preserves the mean.
+    ///
+    /// # Complexity
+    ///
+    /// `O(grid_size * max_order)` time and `O(grid_size)` memory.
     pub fn build(spde: &AgentSPDE, grid_size: usize, max_order: usize) -> Self {
+        let mut rng = rand::thread_rng();
+        Self::build_with_rng(spde, grid_size, max_order, &mut rng)
+    }
+
+    /// Build the canonical model from a seeded RNG.
+    ///
+    /// Identical to [Model::build] except that the noise realization comes
+    /// from rand's StdRng (ChaCha12) seeded with `seed`, so the model is
+    /// reproducible across runs and platforms.
+    ///
+    /// # Complexity
+    ///
+    /// O(grid_size * max_order) time and O(grid_size) memory.
+    pub fn build_seeded(spde: &AgentSPDE, grid_size: usize, max_order: usize, seed: u64) -> Self {
+        let mut rng = rand::rngs::StdRng::seed_from_u64(seed);
+        Self::build_with_rng(spde, grid_size, max_order, &mut rng)
+    }
+
+    /// Shared implementation of [Model::build] and [Model::build_seeded].
+    fn build_with_rng(
+        spde: &AgentSPDE,
+        grid_size: usize,
+        max_order: usize,
+        rng: &mut impl rand::Rng,
+    ) -> Self {
         let d = spde.spatial_dim;
         let mut symbols = Vec::new();
         let mut pi_values = BTreeMap::new();
@@ -156,10 +215,10 @@ impl Model {
         }
 
         // Generate concrete values for noise (random) and integrated versions
-        use rand_distr::{Distribution, Normal};
-        let mut rng = rand::thread_rng();
-        let normal = Normal::new(0.0, 1.0).unwrap();
-        let xi_vals: Vec<f64> = (0..grid_size).map(|_| normal.sample(&mut rng)).collect();
+        use rand_distr::{Distribution, StandardNormal};
+        let xi_vals: Vec<f64> = (0..grid_size)
+            .map(|_| -> f64 { StandardNormal.sample(rng) })
+            .collect();
         pi_values.insert("Ξ".to_string(), DVector::from_vec(xi_vals.clone()));
 
         // I(Ξ) ≈ smoothed noise (approximate convolution with heat kernel)
@@ -174,10 +233,17 @@ impl Model {
             pi_values.insert("I(I(Ξ)·I(Ξ))".to_string(), i_sq);
         }
 
-        Self { spatial_dim: d, symbols, pi_values, grid_size }
+        Self {
+            spatial_dim: d,
+            symbols,
+            pi_values,
+            grid_size,
+        }
     }
 
     /// Evaluate the model at a grid point.
+    ///
+    /// Returns `0.0` for an unknown symbol name or an out-of-range point.
     pub fn evaluate(&self, symbol_name: &str, point: usize) -> f64 {
         self.pi_values
             .get(symbol_name)
@@ -185,7 +251,15 @@ impl Model {
             .unwrap_or(0.0)
     }
 
-    /// The reconstruction operator R maps modelled distributions to actual distributions.
+    /// The reconstruction operator `R` maps modelled distributions to
+    /// concrete grid values.
+    ///
+    /// `R(md)(x) = Σ_τ coeff_τ · Π(τ)(x)`, summed over the symbols present
+    /// in `md`. Symbols absent from the model contribute `0.0`.
+    ///
+    /// # Complexity
+    ///
+    /// `O(|md.coefficients|)`.
     pub fn reconstruct(&self, md: &ModelledDistribution, point: usize) -> f64 {
         let mut result = 0.0;
         for (symbol_name, coeff) in &md.coefficients {
@@ -195,15 +269,28 @@ impl Model {
     }
 }
 
-/// Simple smoothing (approximate heat kernel convolution).
+/// Simple smoothing: `iterations` passes of the periodic `[1/4, 1/2, 1/4]`
+/// binomial filter.
+///
+/// This approximates heat-kernel smoothing; it is not an exact heat kernel
+/// and does not add exactly `2` to the Hölder regularity. The mean of the
+/// vector is preserved exactly (up to rounding).
 fn smooth_vector(v: &DVector<f64>, iterations: usize) -> DVector<f64> {
     let n = v.len();
     let mut current = v.clone();
     for _ in 0..iterations {
         let mut next = DVector::zeros(n);
         for i in 0..n {
-            let prev = if i > 0 { current[i - 1] } else { current[n - 1] };
-            let next_val = if i < n - 1 { current[i + 1] } else { current[0] };
+            let prev = if i > 0 {
+                current[i - 1]
+            } else {
+                current[n - 1]
+            };
+            let next_val = if i < n - 1 {
+                current[i + 1]
+            } else {
+                current[0]
+            };
             next[i] = 0.25 * prev + 0.5 * current[i] + 0.25 * next_val;
         }
         current = next;
@@ -220,19 +307,23 @@ pub struct StructureGroup {
 }
 
 impl StructureGroup {
-    /// Identity group element.
+    /// The identity group element (no translations).
     pub fn identity() -> Self {
-        Self { translations: BTreeMap::new() }
+        Self {
+            translations: BTreeMap::new(),
+        }
     }
 
-    /// Group element for translation by h in space.
+    /// The group element for a translation by `h` in space.
+    ///
+    /// The translation is recorded under the single key `"X"`.
     pub fn translation(h: f64) -> Self {
         let mut translations = BTreeMap::new();
         translations.insert("X".to_string(), h); // spatial monomial
         Self { translations }
     }
 
-    /// Compose two group elements.
+    /// Compose two group elements by adding their translations.
     pub fn compose(&self, other: &StructureGroup) -> StructureGroup {
         let mut result = self.clone();
         for (k, v) in &other.translations {
@@ -242,8 +333,17 @@ impl StructureGroup {
     }
 
     /// Apply the group action to a modelled distribution.
+    ///
+    /// Each translation `h` recorded under a key `k` is **added** to the
+    /// coefficient of the symbol literally named `k`. Note that the
+    /// canonical symbol list built by [`build_structure`] uses the names
+    /// `"X0"`, `"X1"`, ..., so this action is a no-op on those symbols
+    /// unless the caller registers a symbol named exactly `"X"`.
+    ///
+    /// # Complexity
+    ///
+    /// `O(|md.coefficients| + |translations|)`.
     pub fn act(&self, md: &ModelledDistribution) -> ModelledDistribution {
-        // For the canonical structure, the action shifts polynomial parts
         let mut result = md.clone();
         for (k, shift) in &self.translations {
             if let Some(val) = result.coefficients.get_mut(k) {
@@ -254,14 +354,25 @@ impl StructureGroup {
     }
 }
 
-/// Analytical bound on the reconstruction: for a modelled distribution f
-/// of regularity γ > 0, the reconstruction R(f) is in C^{γ-ε}.
+/// The regularity of the reconstruction of a modelled distribution.
+///
+/// The function returns the regularity level stored on the modelled
+/// distribution, i.e. `md.regularity`. It performs no analysis and adds no
+/// `ε` loss: it is a label, not a bound.
 pub fn reconstruction_regularity(md: &ModelledDistribution) -> f64 {
     md.regularity
 }
 
-/// Build the full regularity structure for an agent SPDE.
-/// Returns the ordered symbol list with their regularity exponents.
+/// Build the regularity-structure symbol list for an agent SPDE.
+///
+/// The list always starts with the polynomial symbols `"1"` (regularity 0)
+/// and `"X0"`, ..., `"X{d-1}"` (regularity 1), followed by `Ξ` and
+/// `I(Ξ)`. Depending on the nonlinearity, the products
+/// `I(Ξ)·I(Ξ)`, `I(Ξ)³` and their integrations are appended.
+///
+/// # Complexity
+///
+/// `O(d)` time and memory.
 pub fn build_structure(spde: &AgentSPDE) -> Vec<Symbol> {
     let d = spde.spatial_dim;
     let mut symbols = Vec::new();
@@ -291,7 +402,10 @@ pub fn build_structure(spde: &AgentSPDE) -> Vec<Symbol> {
             symbols.push(Symbol::product(&i_xi, &i_xi));
             symbols.push(Symbol::product(&Symbol::product(&i_xi, &i_xi), &i_xi));
             symbols.push(Symbol::integrate(&Symbol::product(&i_xi, &i_xi)));
-            symbols.push(Symbol::integrate(&Symbol::product(&Symbol::product(&i_xi, &i_xi), &i_xi)));
+            symbols.push(Symbol::integrate(&Symbol::product(
+                &Symbol::product(&i_xi, &i_xi),
+                &i_xi,
+            )));
         }
         _ => {}
     }
@@ -379,10 +493,13 @@ mod tests {
     #[test]
     fn test_model_build() {
         let spde = AgentSPDE {
-            dimension: 1, spatial_dim: 1,
+            dimension: 1,
+            spatial_dim: 1,
             diffusion: DMatrix::identity(1, 1),
             nonlinearity: NonlinearityType::Cubic,
-            noise_intensity: 1.0, mass: 1.0, coupling: 1.0,
+            noise_intensity: 1.0,
+            mass: 1.0,
+            coupling: 1.0,
         };
         let model = Model::build(&spde, 50, 3);
         assert!(!model.symbols.is_empty());
@@ -393,10 +510,13 @@ mod tests {
     #[test]
     fn test_model_reconstruct() {
         let spde = AgentSPDE {
-            dimension: 1, spatial_dim: 1,
+            dimension: 1,
+            spatial_dim: 1,
             diffusion: DMatrix::identity(1, 1),
             nonlinearity: NonlinearityType::Linear,
-            noise_intensity: 1.0, mass: 1.0, coupling: 0.0,
+            noise_intensity: 1.0,
+            mass: 1.0,
+            coupling: 0.0,
         };
         let model = Model::build(&spde, 10, 1);
         let xi = Symbol::xi(1);
@@ -433,10 +553,13 @@ mod tests {
     #[test]
     fn test_build_structure_cubic() {
         let spde = AgentSPDE {
-            dimension: 1, spatial_dim: 1,
+            dimension: 1,
+            spatial_dim: 1,
             diffusion: DMatrix::identity(1, 1),
             nonlinearity: NonlinearityType::Cubic,
-            noise_intensity: 1.0, mass: 1.0, coupling: 1.0,
+            noise_intensity: 1.0,
+            mass: 1.0,
+            coupling: 1.0,
         };
         let structure = build_structure(&spde);
         // Should have: 1, X0, Ξ, I(Ξ), I(Ξ)·I(Ξ), I(Ξ)³, I(I(Ξ)·I(Ξ)), I(I(Ξ)³)
@@ -446,10 +569,13 @@ mod tests {
     #[test]
     fn test_build_structure_linear() {
         let spde = AgentSPDE {
-            dimension: 1, spatial_dim: 1,
+            dimension: 1,
+            spatial_dim: 1,
             diffusion: DMatrix::identity(1, 1),
             nonlinearity: NonlinearityType::Linear,
-            noise_intensity: 1.0, mass: 1.0, coupling: 0.0,
+            noise_intensity: 1.0,
+            mass: 1.0,
+            coupling: 0.0,
         };
         let structure = build_structure(&spde);
         // Only: 1, X0, Ξ, I(Ξ)
