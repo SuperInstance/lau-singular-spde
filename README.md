@@ -96,7 +96,7 @@ Edge cases, fixed once and for all:
   returns `Result` for a numeric range problem. The only integer arithmetic that
   can overflow is documented where it occurs; the two former sites (the fixed
   points of the Gaussian and KPZ theories in dimension above four and above two)
-  were repaired in 0.1.1 and now compute in `f64`.
+  were repaired in 0.1.2 and now compute in `f64`.
 - **Negative inputs.** A negative noise intensity has no realisation and is
   refused by `WhiteNoise::try_new` with `NoiseError::NegativeIntensity`. A negative
   variance has no square root: `WickProduct::evaluate` returns `NaN` for orders
@@ -347,7 +347,7 @@ prefactor `1/(2 pi)^{D/2}` is a normalisation convention of this crate, not the
 `MS-bar` scheme, and the ultraviolet power is the only part of the formula with
 physical meaning. In 0.1.0 the mass counter-term carried the ultraviolet power
 `Lambda^{2(D-2)}`, twice the tadpole power, because the factor was counted
-twice; 0.1.1 corrects it and the test above pins the corrected power.
+twice; 0.1.2 corrects it and the test above pins the corrected power.
 
 **Theorem 11 (renormalisation-group fixed points).** For the super-renormalisable
 Phi4 beta function `beta(lambda) = (4-D) lambda - a lambda^2` the fixed points
@@ -685,13 +685,13 @@ chapter is an average over runs or devices.
 lau-singular-spde = "0.1"
 ```
 
-This tree is version **0.1.1**. The requirement `0.1` accepts it, and the
+This tree is version **0.1.2**. The requirement `0.1` accepts it, and the
 previous published release 0.1.0, under Cargo's caret rules. The crate needs
 Rust 2021 and a Rust version of at least 1.70.
 
 Dependencies: `nalgebra` (vectors and dense matrices), `serde` (derives on the
 public data types), `rand` and `rand_distr` (noise). `serde_json` and
-`thiserror` were dependencies of the 0.1.0 draft and were removed in 0.1.1
+`thiserror` were dependencies of the 0.1.0 draft and were removed in 0.1.2
 because nothing used them. `approx` is a dev-dependency only, used by the unit
 tests; it is not a runtime dependency.
 
@@ -1067,7 +1067,7 @@ structure (`Model::build_seeded`, `build_structure`, `Symbol`) is a parallel
 description of the same equation and is not consumed by the solver.
 ## Limitations
 
-Facts about the 0.1.1 release. Nothing here is a promise about a later version.
+Facts about the 0.1.2 release. Nothing here is a promise about a later version.
 
 - **Cost ceilings.** `discrete_laplacian` builds a dense `n x n` matrix and
   `euler_maruyama_step` multiplies by it: `O(n^2)` time and `O(n^2)` memory per
@@ -1086,7 +1086,7 @@ Facts about the 0.1.1 release. Nothing here is a promise about a later version.
   `epsilon^-(D-2)` become `INFINITY` for large arguments, and a `NaN` input
   propagates silently through the linear algebra. The only integer arithmetic
   that can overflow was in the fixed points of the Gaussian and KPZ theories;
-  both were repaired in 0.1.1 and now compute in `f64`.
+  both were repaired in 0.1.2 and now compute in `f64`.
 - **Numerical caveats.** The time integrator is first order and explicit, so it
   is stable only for a small enough `dt` relative to `dx^2`; the crate does not
   check this. The centred difference of the Laplacian is second order for

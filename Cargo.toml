@@ -1,6 +1,6 @@
 [package]
 name = "lau-singular-spde"
-version = "0.1.1"
+version = "0.1.2"
 edition = "2021"
 rust-version = "1.70"
 description = "Singular stochastic PDE formulation of agent learning dynamics: Holder exponents, Wick ordering, one-loop counter-terms and renormalisation-group beta functions."
@@ -8,7 +8,7 @@ license = "MIT"
 repository = "https://github.com/SuperInstance/lau-singular-spde"
 documentation = "https://docs.rs/lau-singular-spde"
 readme = "README.md"
-keywords = ["spde", "regularity-structures", "renormalization", "stochastic", "agent-learning"]
+keywords = ["spde", "regularity", "renormalization", "stochastic", "agent-learning"]
 categories = ["mathematics", "science"]
 
 [dependencies]

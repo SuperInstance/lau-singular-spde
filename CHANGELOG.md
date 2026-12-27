@@ -3,9 +3,16 @@
 All notable changes to `lau-singular-spde` are recorded here. The format follows
 Keep a Changelog; the crate follows semantic versioning.
 
-## 0.1.1 - 2026-12-27
+## 0.1.2 - 2026-12-27
 
 Textbook README, doctested examples, and five correctness fixes.
+
+The release was first prepared as 0.1.1. The registry rejected that upload
+because the keyword `regularity-structures` is 21 characters long and crates.io
+limits a keyword to fewer than 20, so 0.1.1 was never published. The keyword is
+now `regularity`, the keyword the published 0.1.0 already carried, and the
+version number was moved to 0.1.2. No library behaviour changed between the
+two attempts.
 
 ### Fixed
 
